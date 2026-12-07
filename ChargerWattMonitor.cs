@@ -48,6 +48,94 @@ namespace ChargerWattMonitor
 
         [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
         public static extern int nvmlDeviceGetPowerUsage(IntPtr device, out uint powerMilliwatts);
+
+        public static readonly Guid GUID_DEVCLASS_BATTERY = new Guid("72631e54-78a4-11d0-bcf7-00aa00b7b32a");
+        public const uint DIGCF_PRESENT = 0x02;
+        public const uint DIGCF_DEVICEINTERFACE = 0x10;
+        public const uint GENERIC_READ = 0x80000000;
+        public const uint FILE_SHARE_READ = 0x01;
+        public const uint FILE_SHARE_WRITE = 0x02;
+        public const uint OPEN_EXISTING = 3;
+        public const uint IOCTL_BATTERY_QUERY_TAG = 0x294040;
+        public const uint IOCTL_BATTERY_QUERY_INFORMATION = 0x294044;
+        public const uint IOCTL_BATTERY_QUERY_STATUS = 0x29404C;
+        public const uint BATTERY_POWER_ON_LINE = 0x00000001;
+        public const uint BATTERY_DISCHARGING = 0x00000002;
+        public const uint BATTERY_CHARGING = 0x00000004;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_DEVICE_INTERFACE_DATA
+        {
+            public int cbSize;
+            public Guid InterfaceClassGuid;
+            public int Flags;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BATTERY_WAIT_STATUS
+        {
+            public uint BatteryTag;
+            public uint Timeout;
+            public uint PowerState;
+            public uint LowCapacity;
+            public uint HighCapacity;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BATTERY_STATUS
+        {
+            public uint PowerState;
+            public uint Capacity;
+            public uint Voltage;
+            public int Rate;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BATTERY_QUERY_INFORMATION
+        {
+            public uint BatteryTag;
+            public int InformationLevel;
+            public int AtRate;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BATTERY_INFORMATION
+        {
+            public uint Capabilities;
+            public byte Technology;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 3)]
+            public byte[] Reserved;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)]
+            public byte[] Chemistry;
+            public uint DesignedCapacity;
+            public uint FullChargedCapacity;
+            public uint DefaultAlert1;
+            public uint DefaultAlert2;
+            public uint CriticalBias;
+            public uint CycleCount;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, IntPtr enumerator, IntPtr hwndParent, uint flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiEnumDeviceInterfaces(IntPtr deviceInfoSet, IntPtr deviceInfoData, ref Guid interfaceClassGuid, uint memberIndex, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr deviceInfoSet, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData, IntPtr deviceInterfaceDetailData, int deviceInterfaceDetailDataSize, out int requiredSize, IntPtr deviceInfoData);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateFile(string fileName, uint desiredAccess, uint shareMode, IntPtr securityAttributes, uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool DeviceIoControl(IntPtr hDevice, uint ioControlCode, IntPtr inBuffer, int inBufferSize, IntPtr outBuffer, int outBufferSize, out int bytesReturned, IntPtr overlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
     }
 
     internal sealed class PowerReading
@@ -158,6 +246,10 @@ namespace ChargerWattMonitor
         private PerformanceCounter _cpuPkgCounter;
         private bool _nvmlInitialized;
         private bool _nvmlUnavailable;
+        private IntPtr _batteryHandle = IntPtr.Zero;
+        private uint _batteryTag;
+        private int _cachedBrightness = 50;
+        private DateTime _lastBrightnessRead = DateTime.MinValue;
         private double _cachedFullCapacityMwh;
         private DateTime _lastFullCapRead = DateTime.MinValue;
         private bool _hasPrevCharger;
@@ -289,7 +381,112 @@ namespace ChargerWattMonitor
             }
         }
 
-        private void ReadBatteryWmi(
+        private void CloseBatteryHandle()
+        {
+            if (_batteryHandle != IntPtr.Zero && _batteryHandle != new IntPtr(-1))
+            {
+                try { NativeMethods.CloseHandle(_batteryHandle); } catch { }
+            }
+            _batteryHandle = IntPtr.Zero;
+            _batteryTag = 0;
+        }
+
+        private bool EnsureBatteryHandle()
+        {
+            if (_batteryHandle != IntPtr.Zero && _batteryHandle != new IntPtr(-1) && _batteryTag != 0)
+            {
+                return true;
+            }
+            CloseBatteryHandle();
+
+            Guid battGuid = NativeMethods.GUID_DEVCLASS_BATTERY;
+            IntPtr hdev = NativeMethods.SetupDiGetClassDevs(
+                ref battGuid, IntPtr.Zero, IntPtr.Zero,
+                NativeMethods.DIGCF_PRESENT | NativeMethods.DIGCF_DEVICEINTERFACE);
+
+            if (hdev == IntPtr.Zero || hdev == new IntPtr(-1)) return false;
+
+            try
+            {
+                NativeMethods.SP_DEVICE_INTERFACE_DATA did = new NativeMethods.SP_DEVICE_INTERFACE_DATA();
+                did.cbSize = Marshal.SizeOf(typeof(NativeMethods.SP_DEVICE_INTERFACE_DATA));
+
+                if (!NativeMethods.SetupDiEnumDeviceInterfaces(hdev, IntPtr.Zero, ref battGuid, 0, ref did))
+                {
+                    return false;
+                }
+
+                int requiredSize = 0;
+                NativeMethods.SetupDiGetDeviceInterfaceDetail(hdev, ref did, IntPtr.Zero, 0, out requiredSize, IntPtr.Zero);
+                if (requiredSize <= 0) return false;
+
+                IntPtr detailPtr = Marshal.AllocHGlobal(requiredSize);
+                try
+                {
+                    Marshal.WriteInt32(detailPtr, IntPtr.Size == 8 ? 8 : 6);
+                    int dummy;
+                    if (!NativeMethods.SetupDiGetDeviceInterfaceDetail(hdev, ref did, detailPtr, requiredSize, out dummy, IntPtr.Zero))
+                    {
+                        return false;
+                    }
+
+                    string devicePath = Marshal.PtrToStringUni(new IntPtr(detailPtr.ToInt64() + 4));
+                    IntPtr h = NativeMethods.CreateFile(
+                        devicePath,
+                        NativeMethods.GENERIC_READ,
+                        NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE,
+                        IntPtr.Zero,
+                        NativeMethods.OPEN_EXISTING,
+                        0,
+                        IntPtr.Zero);
+
+                    if (h == IntPtr.Zero || h == new IntPtr(-1)) return false;
+
+                    uint tag = 0;
+                    int bytesRet = 0;
+                    IntPtr waitBuf = Marshal.AllocHGlobal(4);
+                    IntPtr tagBuf = Marshal.AllocHGlobal(4);
+                    try
+                    {
+                        Marshal.WriteInt32(waitBuf, 0);
+                        if (NativeMethods.DeviceIoControl(h, NativeMethods.IOCTL_BATTERY_QUERY_TAG, waitBuf, 4, tagBuf, 4, out bytesRet, IntPtr.Zero))
+                        {
+                            tag = (uint)Marshal.ReadInt32(tagBuf);
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(waitBuf);
+                        Marshal.FreeHGlobal(tagBuf);
+                    }
+
+                    if (tag == 0)
+                    {
+                        NativeMethods.CloseHandle(h);
+                        return false;
+                    }
+
+                    _batteryHandle = h;
+                    _batteryTag = tag;
+                    return true;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(detailPtr);
+                }
+            }
+            catch
+            {
+                CloseBatteryHandle();
+                return false;
+            }
+            finally
+            {
+                NativeMethods.SetupDiDestroyDeviceInfoList(hdev);
+            }
+        }
+
+        private bool TryReadBatteryIoctl(
             out bool powerOnline,
             out bool charging,
             out bool discharging,
@@ -297,6 +494,123 @@ namespace ChargerWattMonitor
             out double dischargeWatts,
             out int batteryPercent)
         {
+            powerOnline = false;
+            charging = false;
+            discharging = false;
+            chargeWatts = 0.0;
+            dischargeWatts = 0.0;
+            batteryPercent = 0;
+
+            if (!EnsureBatteryHandle()) return false;
+
+            try
+            {
+                if (_cachedFullCapacityMwh <= 0.0 || (DateTime.UtcNow - _lastFullCapRead).TotalSeconds >= 60.0)
+                {
+                    NativeMethods.BATTERY_QUERY_INFORMATION bqi = new NativeMethods.BATTERY_QUERY_INFORMATION();
+                    bqi.BatteryTag = _batteryTag;
+                    bqi.InformationLevel = 0;
+                    bqi.AtRate = 0;
+
+                    int inSize = Marshal.SizeOf(typeof(NativeMethods.BATTERY_QUERY_INFORMATION));
+                    int outSize = Marshal.SizeOf(typeof(NativeMethods.BATTERY_INFORMATION));
+                    IntPtr inPtr = Marshal.AllocHGlobal(inSize);
+                    IntPtr outPtr = Marshal.AllocHGlobal(outSize);
+                    try
+                    {
+                        Marshal.StructureToPtr(bqi, inPtr, false);
+                        int bytesRet;
+                        if (NativeMethods.DeviceIoControl(_batteryHandle, NativeMethods.IOCTL_BATTERY_QUERY_INFORMATION, inPtr, inSize, outPtr, outSize, out bytesRet, IntPtr.Zero))
+                        {
+                            NativeMethods.BATTERY_INFORMATION bi = (NativeMethods.BATTERY_INFORMATION)Marshal.PtrToStructure(outPtr, typeof(NativeMethods.BATTERY_INFORMATION));
+                            if (bi.FullChargedCapacity > 0 && bi.FullChargedCapacity < 500000)
+                            {
+                                _cachedFullCapacityMwh = bi.FullChargedCapacity;
+                                _lastFullCapRead = DateTime.UtcNow;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(inPtr);
+                        Marshal.FreeHGlobal(outPtr);
+                    }
+                }
+
+                NativeMethods.BATTERY_WAIT_STATUS bws = new NativeMethods.BATTERY_WAIT_STATUS();
+                bws.BatteryTag = _batteryTag;
+
+                int waitSize = Marshal.SizeOf(typeof(NativeMethods.BATTERY_WAIT_STATUS));
+                int statSize = Marshal.SizeOf(typeof(NativeMethods.BATTERY_STATUS));
+                IntPtr waitPtr = Marshal.AllocHGlobal(waitSize);
+                IntPtr statPtr = Marshal.AllocHGlobal(statSize);
+                try
+                {
+                    Marshal.StructureToPtr(bws, waitPtr, false);
+                    int bytesRet;
+                    if (!NativeMethods.DeviceIoControl(_batteryHandle, NativeMethods.IOCTL_BATTERY_QUERY_STATUS, waitPtr, waitSize, statPtr, statSize, out bytesRet, IntPtr.Zero))
+                    {
+                        CloseBatteryHandle();
+                        return false;
+                    }
+
+                    NativeMethods.BATTERY_STATUS bs = (NativeMethods.BATTERY_STATUS)Marshal.PtrToStructure(statPtr, typeof(NativeMethods.BATTERY_STATUS));
+                    powerOnline = (bs.PowerState & NativeMethods.BATTERY_POWER_ON_LINE) != 0;
+                    charging = (bs.PowerState & NativeMethods.BATTERY_CHARGING) != 0;
+                    discharging = (bs.PowerState & NativeMethods.BATTERY_DISCHARGING) != 0;
+
+                    if (bs.Rate != int.MinValue)
+                    {
+                        if (bs.Rate > 0 && bs.Rate < 500000)
+                        {
+                            chargeWatts = bs.Rate / 1000.0;
+                        }
+                        else if (bs.Rate < 0 && bs.Rate > -500000)
+                        {
+                            dischargeWatts = (-bs.Rate) / 1000.0;
+                        }
+                    }
+
+                    if (_cachedFullCapacityMwh > 0.0 && bs.Capacity < 500000)
+                    {
+                        int pct = (int)Math.Round((bs.Capacity / _cachedFullCapacityMwh) * 100.0);
+                        if (pct < 0) pct = 0;
+                        if (pct > 100) pct = 100;
+                        batteryPercent = pct;
+                    }
+                    else
+                    {
+                        PowerStatus ps = SystemInformation.PowerStatus;
+                        batteryPercent = ps.BatteryLifePercent <= 1.0f ? (int)Math.Round(ps.BatteryLifePercent * 100.0) : 0;
+                    }
+                    return true;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(waitPtr);
+                    Marshal.FreeHGlobal(statPtr);
+                }
+            }
+            catch
+            {
+                CloseBatteryHandle();
+                return false;
+            }
+        }
+
+        private void ReadBatteryFast(
+            out bool powerOnline,
+            out bool charging,
+            out bool discharging,
+            out double chargeWatts,
+            out double dischargeWatts,
+            out int batteryPercent)
+        {
+            if (TryReadBatteryIoctl(out powerOnline, out charging, out discharging, out chargeWatts, out dischargeWatts, out batteryPercent))
+            {
+                return;
+            }
+
             PowerStatus ps = SystemInformation.PowerStatus;
             powerOnline = (ps.PowerLineStatus == PowerLineStatus.Online);
             charging = (ps.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
@@ -386,6 +700,11 @@ namespace ChargerWattMonitor
 
         private int ReadBrightness()
         {
+            if ((DateTime.UtcNow - _lastBrightnessRead).TotalSeconds < 15.0)
+            {
+                return _cachedBrightness;
+            }
+            _lastBrightnessRead = DateTime.UtcNow;
             try
             {
                 using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
@@ -399,7 +718,11 @@ namespace ChargerWattMonitor
                             if (obj["CurrentBrightness"] != null)
                             {
                                 int b = Convert.ToInt32(obj["CurrentBrightness"]);
-                                if (b >= 0 && b <= 100) return b;
+                                if (b >= 0 && b <= 100)
+                                {
+                                    _cachedBrightness = b;
+                                    return b;
+                                }
                             }
                             break;
                         }
@@ -409,7 +732,7 @@ namespace ChargerWattMonitor
             catch
             {
             }
-            return 50;
+            return _cachedBrightness;
         }
 
         public PowerReading Read(bool forceGpu)
@@ -420,7 +743,7 @@ namespace ChargerWattMonitor
             double chargeWatts;
             double dischargeWatts;
             int batteryPercent;
-            ReadBatteryWmi(out powerOnline, out charging, out discharging, out chargeWatts, out dischargeWatts, out batteryPercent);
+            ReadBatteryFast(out powerOnline, out charging, out discharging, out chargeWatts, out dischargeWatts, out batteryPercent);
 
             double cpuPkgWatts = ReadCpuPkgWatts();
             int brightness = ReadBrightness();
@@ -529,6 +852,7 @@ namespace ChargerWattMonitor
         {
             if (_disposed) return;
             _disposed = true;
+            CloseBatteryHandle();
             EnsureNvmlShutdown();
             if (_cpuPkgCounter != null)
             {
@@ -555,6 +879,7 @@ namespace ChargerWattMonitor
         private PowerReading _latest;
         private double _peakWatts;
         private IntPtr _currentTrayHIcon = IntPtr.Zero;
+        private string _lastTrayKey;
         private bool _reallyClose;
 
         // UI Controls
@@ -984,7 +1309,7 @@ namespace ChargerWattMonitor
                 catch
                 {
                 }
-                _wakeEvent.WaitOne(1000);
+                _wakeEvent.WaitOne(1500);
                 _wakeEvent.Reset();
             }
         }
@@ -1084,6 +1409,9 @@ namespace ChargerWattMonitor
             int val = (int)Math.Round(watts);
             string text = pluggedIn ? val.ToString(CultureInfo.InvariantCulture) : "BAT";
             if (text.Length > 3) text = "99+";
+            string key = (pluggedIn ? "1:" : "0:") + text;
+            if (key == _lastTrayKey) return;
+            _lastTrayKey = key;
 
             using (Bitmap bmp = new Bitmap(32, 32))
             using (Graphics g = Graphics.FromImage(bmp))
